@@ -1,6 +1,6 @@
 # SAR - Sync AI Rules
 
-A Homebrew package for syncing AI software rules between different agent rule files using soft links. Automatically detects rule files and provides an interactive UI to select the main one when multiple exist.
+A small CLI tool for syncing AI software rules between different agent rule files using soft links. Automatically detects rule files and provides an interactive UI to select the main one when multiple exist.
 
 ## Installation
 
