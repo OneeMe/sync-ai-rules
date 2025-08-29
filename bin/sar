@@ -1,0 +1,344 @@
+#!/bin/bash
+
+# sar - Sync AI Rules
+# A tool to sync AI software rules between agent rule files using soft links
+
+set -e
+
+VERSION="1.0.0"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Possible rule files (in order of priority for auto-detection)
+RULE_FILES=(".cursorrules" "CLAUDE.md" "AGENTS.md" "claude.md" "agents.md" ".cursor-rules" "cursor-rules.md")
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+print_usage() {
+    echo "sar - Sync AI Rules v${VERSION}"
+    echo ""
+    echo "Usage: sar [OPTIONS]"
+    echo ""
+    echo "Automatically syncs AI agent rules between different rule files using soft links."
+    echo "If multiple rule files exist, shows an interactive menu to choose the main one."
+    echo ""
+    echo "Options:"
+    echo "  --status     Show current sync status without making changes"
+    echo "  --unlink     Remove all soft links"
+    echo "  --dry-run    Show what would be done without making changes"
+    echo "  --help       Show this help message"
+    echo "  --version    Show version information"
+    echo ""
+    echo "Supported rule files:"
+    echo "  .cursorrules, CLAUDE.md, AGENTS.md, claude.md, agents.md"
+    echo "  .cursor-rules, cursor-rules.md"
+}
+
+log_info() {
+    echo -e "${BLUE}[INFO]${NC} $1"
+}
+
+log_success() {
+    echo -e "${GREEN}[SUCCESS]${NC} $1"
+}
+
+log_warning() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+}
+
+is_symlink() {
+    local file="$1"
+    [[ -L "$file" ]]
+}
+
+get_link_target() {
+    local file="$1"
+    if is_symlink "$file"; then
+        readlink "$file"
+    else
+        echo ""
+    fi
+}
+
+find_rule_files() {
+    local found_files=()
+    for file in "${RULE_FILES[@]}"; do
+        if [[ -f "$file" ]]; then
+            found_files+=("$file")
+        fi
+    done
+    printf '%s\n' "${found_files[@]}"
+}
+
+select_main_rule_file() {
+    local files=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && files+=("$line")
+    done < <(find_rule_files)
+    
+    if [[ ${#files[@]} -eq 0 ]]; then
+        log_error "No rule files found in current directory"
+        log_info "Looked for: ${RULE_FILES[*]}"
+        return 1
+    elif [[ ${#files[@]} -eq 1 ]]; then
+        echo "${files[0]}"
+        return 0
+    fi
+    
+    echo -e "${CYAN}Multiple rule files found. Please select the main one to sync from:${NC}"
+    echo ""
+    
+    for i in "${!files[@]}"; do
+        local file="${files[$i]}"
+        local size=$(wc -c < "$file" 2>/dev/null || echo "0")
+        local status=""
+        
+        if is_symlink "$file"; then
+            status=" ${YELLOW}(symlink)${NC}"
+        fi
+        
+        echo -e "  $((i+1)). ${GREEN}$file${NC} (${size} bytes)${status}"
+    done
+    
+    echo ""
+    while true; do
+        echo -n "Enter your choice (1-${#files[@]}): "
+        read -r choice
+        
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 ]] && [[ "$choice" -le "${#files[@]}" ]]; then
+            echo "${files[$((choice-1))]}"
+            return 0
+        else
+            echo -e "${RED}Invalid choice. Please enter a number between 1 and ${#files[@]}.${NC}"
+        fi
+    done
+}
+
+sync_rules() {
+    local source_file="$1"
+    local dry_run="$2"
+    
+    if [[ ! -f "$source_file" ]]; then
+        log_error "Source file does not exist: $source_file"
+        return 1
+    fi
+    
+    # Find all other rule files to sync to
+    local targets=()
+    while IFS= read -r line; do
+        [[ -n "$line" && "$line" != "$source_file" ]] && targets+=("$line")
+    done < <(find_rule_files)
+    
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        log_info "No other rule files found to sync to"
+        return 0
+    fi
+    
+    log_info "Syncing from source: $source_file"
+    
+    for target in "${targets[@]}"; do
+        if [[ "$dry_run" == "true" ]]; then
+            if [[ -f "$target" ]]; then
+                if is_symlink "$target"; then
+                    log_info "[DRY RUN] Would update symlink: $target -> $source_file"
+                else
+                    log_info "[DRY RUN] Would backup and replace: $target"
+                fi
+            else
+                log_info "[DRY RUN] Would create symlink: $target -> $source_file"
+            fi
+            continue
+        fi
+        
+        # Backup existing file if it's not a symlink
+        if [[ -f "$target" && ! -L "$target" ]]; then
+            backup_file="${target}.backup.$(date +%s)"
+            mv "$target" "$backup_file"
+            log_warning "Backed up existing $target to $backup_file"
+        fi
+        
+        # Remove existing symlink if it exists
+        if [[ -L "$target" ]]; then
+            rm "$target"
+        fi
+        
+        # Create new symlink
+        ln -s "$source_file" "$target"
+        log_success "Created symlink: $target -> $source_file"
+    done
+}
+
+show_status() {
+    local files=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && files+=("$line")
+    done < <(find_rule_files)
+    
+    if [[ ${#files[@]} -eq 0 ]]; then
+        log_error "No rule files found in current directory"
+        return 1
+    fi
+    
+    echo "=== Sync AI Rules Status ==="
+    echo ""
+    
+    # Determine sync relationships
+    local main_file=""
+    local synced_files=()
+    local independent_files=()
+    
+    for file in "${files[@]}"; do
+        if is_symlink "$file"; then
+            synced_files+=("$file")
+        else
+            independent_files+=("$file")
+            if [[ -z "$main_file" ]]; then
+                # Find if this file is the target of any symlinks
+                for other in "${files[@]}"; do
+                    if [[ "$other" != "$file" ]] && is_symlink "$other"; then
+                        local link_target=$(get_link_target "$other")
+                        if [[ "$link_target" == "$file" ]]; then
+                            main_file="$file"
+                            break
+                        fi
+                    fi
+                done
+            fi
+        fi
+    done
+    
+    if [[ -n "$main_file" ]]; then
+        echo -e "${GREEN}Main rule file:${NC}"
+        echo -e "  ${BLUE}$main_file${NC} ($(wc -c < "$main_file") bytes)"
+        echo ""
+        
+        if [[ ${#synced_files[@]} -gt 0 ]]; then
+            echo -e "${GREEN}Synced files:${NC}"
+            for file in "${synced_files[@]}"; do
+                local target=$(get_link_target "$file")
+                if [[ "$target" == "$main_file" ]]; then
+                    echo -e "  ${CYAN}$file${NC} -> $target"
+                else
+                    echo -e "  ${YELLOW}$file${NC} -> $target ${RED}(not synced to main)${NC}"
+                fi
+            done
+            echo ""
+        fi
+    fi
+    
+    if [[ ${#independent_files[@]} -gt 0 ]]; then
+        echo -e "${YELLOW}Independent files:${NC}"
+        for file in "${independent_files[@]}"; do
+            if [[ "$file" != "$main_file" ]]; then
+                echo -e "  ${YELLOW}$file${NC} ($(wc -c < "$file") bytes)"
+            fi
+        done
+    fi
+}
+
+unlink_all() {
+    local dry_run="$1"
+    
+    local files=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && files+=("$line")
+    done < <(find_rule_files)
+    
+    if [[ ${#files[@]} -eq 0 ]]; then
+        log_error "No rule files found"
+        return 1
+    fi
+    
+    log_info "Removing symlinks..."
+    local removed_count=0
+    
+    for file in "${files[@]}"; do
+        if is_symlink "$file"; then
+            if [[ "$dry_run" == "true" ]]; then
+                log_info "[DRY RUN] Would remove symlink: $file"
+                ((removed_count++))
+            else
+                rm "$file"
+                log_success "Removed symlink: $file"
+                ((removed_count++))
+            fi
+        fi
+    done
+    
+    if [[ $removed_count -eq 0 ]]; then
+        log_info "No symlinks found to remove"
+    else
+        if [[ "$dry_run" == "true" ]]; then
+            log_info "[DRY RUN] Would remove $removed_count symlink(s)"
+        else
+            log_success "Removed $removed_count symlink(s)"
+        fi
+    fi
+}
+
+# Parse command line arguments
+DRY_RUN="false"
+SHOW_STATUS="false"
+UNLINK_ALL="false"
+SHOW_HELP="false"
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --status)
+            SHOW_STATUS="true"
+            shift
+            ;;
+        --unlink)
+            UNLINK_ALL="true"
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN="true"
+            shift
+            ;;
+        --version)
+            echo "sar version $VERSION"
+            exit 0
+            ;;
+        --help|-h)
+            SHOW_HELP="true"
+            shift
+            ;;
+        *)
+            log_error "Unknown option: $1"
+            print_usage
+            exit 1
+            ;;
+    esac
+done
+
+# Execute based on flags
+if [[ "$SHOW_HELP" == "true" ]]; then
+    print_usage
+    exit 0
+elif [[ "$SHOW_STATUS" == "true" ]]; then
+    show_status
+    exit 0
+elif [[ "$UNLINK_ALL" == "true" ]]; then
+    unlink_all "$DRY_RUN"
+    exit 0
+else
+    # Default behavior: sync rules
+    main_file=$(select_main_rule_file)
+    if [[ $? -eq 0 && -n "$main_file" ]]; then
+        log_info "Selected main rule file: $main_file"
+        sync_rules "$main_file" "$DRY_RUN"
+    else
+        log_error "Failed to select main rule file"
+        exit 1
+    fi
+fi
